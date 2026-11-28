@@ -100,3 +100,20 @@ def normalize_settings(settings: dict) -> dict[str, int]:
         )
         for field in SPEC["settings"]
     }
+
+
+def validate_excluded_samples(records: list[dict], excluded_samples: list[int] | None) -> list[int]:
+    """校验剔除的留样采样点：只能落在留样段内，且不得剔除全部留样点。"""
+    if not excluded_samples:
+        return []
+    calibration_count = sum(row["split"] == CALIBRATION for row in records)
+    holdout = {row["sample_index"] for row in records[calibration_count:]}
+    excluded: set[int] = set()
+    for value in excluded_samples:
+        index = _integer(value, "剔除的留样采样点序号", 0, MAX_INDEX)
+        if index not in holdout:
+            raise ValueError(f"采样点 {index} 不是留样段采样点，无法剔除。")
+        excluded.add(index)
+    if len(excluded) == len(holdout):
+        raise ValueError("不能剔除全部留样采样点，至少保留一个采样点用于复核。")
+    return sorted(excluded)

@@ -24,6 +24,8 @@ API 默认监听 `127.0.0.1:19342`。接口文档在 `/api/docs`，机器可读�
 2. `GET /api/spec` 查看 CSV 列、参数和结果口径。`GET /api/datasets` 查找演示台账，或用 `POST /api/datasets` 提交带 `name`、`csv` 的 JSON。
 3. `POST /api/runs` 提交 `dataset_id`、`label` 和可选的 `settings`。响应包含运行 ID 及最终状态。`GET /api/runs/{id}` 返回业务指标、表格或失败原因。
 4. 负责人调用 `POST /api/runs/{id}/review`，提交 `decision`（`approved` 或 `rejected`）和 `note`。批准后可通过 `GET /api/runs/{id}/export/{table_key}` 下载业务表。表名和字段从运行结果取得。
+5. 发现留样点误标时，调用 `POST /api/runs/{id}/exclude` 提交要剔除的 `samples`（留样采样点序号）与可选 `label`，按剩余采样重算新稿。剔除入账后旧稿停止签收，已批准的旧稿仍可导出；新稿需重新复核通过。
+6. 负责人对已批准的最新稿调用 `POST /api/runs/{id}/signoff`，提交 `idempotency_key` 与 `note`。按留样窗、成分和麦通道逐项结算：已签窗按“新值 − 此前签收之和”补差，整窗无点可算则冲回；相同幂等键重试不重复入账。`GET /api/runs/{id}/settlement` 汇总该稿链的签收与调整明细。
 
 ## 代码与配置
 

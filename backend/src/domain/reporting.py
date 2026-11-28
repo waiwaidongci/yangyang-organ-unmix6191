@@ -1,9 +1,11 @@
 import numpy as np
 
+from .attribution import attribution_rows
 from .diagnostics import (
     CORRELATION_REVIEW_LEVEL,
     RESIDUAL_REVIEW_PERCENT,
     dependence_rows,
+    holdout_residual_error,
     residual_rows,
     review_rows,
     rms,
@@ -16,7 +18,17 @@ def _table(key: str, title: str, labels: dict[str, str], records: list[dict]) ->
     return {"key": key, "title": title, "columns": list(labels), "labels": labels, "rows": records}
 
 
-def build_report(rows: list[dict], microphones: np.ndarray, calibration_count: int, separation: Separation) -> dict:
+def build_report(
+    rows: list[dict],
+    microphones: np.ndarray,
+    calibration_count: int,
+    separation: Separation,
+    excluded_samples: list[int] | None = None,
+) -> dict:
+    excluded_samples = sorted(set(excluded_samples or ()))
+    excluded = set(excluded_samples)
+    keep = np.asarray([row["sample_index"] not in excluded for row in rows], dtype=bool)
+    discarded = sum(1 for row in rows[calibration_count:] if row["sample_index"] in excluded)
     components = [f"ic_{index + 1}" for index in range(separation.scores.shape[1])]
     score_labels = {key: f"成分 {index}（校准单位方差）" for index, key in enumerate(components, 1)}
     tracks = [
@@ -38,11 +50,15 @@ def build_report(rows: list[dict], microphones: np.ndarray, calibration_count: i
         }
         for mic_index, channel in enumerate(MIC_KEYS)
     ]
-    dependence = dependence_rows(separation.scores, calibration_count, components)
-    channel_errors = residual_rows(microphones, separation, calibration_count)
+    dependence = dependence_rows(separation.scores, calibration_count, components, keep)
+    channel_errors = residual_rows(microphones, separation, calibration_count, keep)
+    attribution = attribution_rows(rows, microphones, calibration_count, separation, excluded)
     calibration_scale = float(rms(microphones[:calibration_count] - separation.mean))
-    holdout_error_pct = 100 * float(rms(separation.residual[calibration_count:])) / calibration_scale
-    windows = review_rows(rows, separation.residual, calibration_count, calibration_scale)
+    holdout_error = holdout_residual_error(separation, calibration_count, keep)
+    holdout_error_pct = (
+        100 * holdout_error / calibration_scale if holdout_error is not None else None
+    )
+    windows = review_rows(rows, separation.residual, calibration_count, calibration_scale, keep)
     holdout_pairs = [row for row in dependence if row["split"] == HOLDOUT]
     max_pearson = max((abs(row["pearson"]) for row in holdout_pairs if row["pearson"] is not None), default=None)
     flagged_pairs = [
@@ -61,7 +77,9 @@ def build_report(rows: list[dict], microphones: np.ndarray, calibration_count: i
         warnings.append(f"{'、'.join(clipped)}存在满量程采样，请复核是否削顶。")
     if any(row["holdout_residual_pct"] is None for row in channel_errors):
         warnings.append("有麦克风在校准段几乎静音，该通道的相对残差留空，请查看绝对残差。")
-    if holdout_error_pct >= RESIDUAL_REVIEW_PERCENT:
+    if discarded:
+        warnings.append(f"已剔除 {discarded} 个留样采样点，残差、相关性和误差降幅均按剩余采样重算。")
+    if holdout_error_pct is not None and holdout_error_pct >= RESIDUAL_REVIEW_PERCENT:
         warnings.append(f"留样相对残差达到 {RESIDUAL_REVIEW_PERCENT:g}%，请按窗口顺序复听并检查遗漏成分。")
     if flagged_pairs:
         warnings.append(f"留样有 {len(flagged_pairs)} 对成分的相关绝对值达到 {CORRELATION_REVIEW_LEVEL:g}，请复听是否串入。")
@@ -72,17 +90,19 @@ def build_report(rows: list[dict], microphones: np.ndarray, calibration_count: i
     return {
         "summary": (
             f"用 {calibration_count} 条校准采样拟合 FastICA，拆出 {len(components)} 条校准单位方差成分，"
-            f"另用 {len(rows) - calibration_count} 条留样采样核查。成分按校准时对四麦的贡献强度排列，"
+            f"另用 {len(rows) - calibration_count - discarded} 条留样采样核查。成分按校准时对四麦的贡献强度排列，"
             "各成分的最大绝对载荷取正。编号、极性与原声增益存在歧义，声源身份请听录音确认。"
-            f"残差衡量四麦重建误差，相关性用于发现可疑串入。相关较小仍需试听核实。{next_step}"
+            f"残差衡量四麦重建误差，相关性用于发现可疑串入，误差降幅按留样窗报告。相关较小仍需试听核实。{next_step}"
         ),
         "metrics": {
             "保留成分数": len(components),
             "校准通道有效秩": separation.rank,
             "FastICA 迭代次数": separation.iterations,
-            "留样相对残差（%）": round(holdout_error_pct, 6),
+            "留样相对残差（%）": round(holdout_error_pct, 6) if holdout_error_pct is not None else None,
             "留样最大绝对 Pearson 相关": round(max_pearson, 6) if max_pearson is not None else None,
+            "剔除留样点数": discarded,
         },
+        "excluded_samples": excluded_samples,
         "tables": [
             _table("component_tracks", "逐点成分采样", {
                 **{key: SPEC["fields"][key] for key in ("id", "sample_index", "sample_rate_hz", "split")},
@@ -119,6 +139,17 @@ def build_report(rows: list[dict], microphones: np.ndarray, calibration_count: i
                 "residual_pct": "窗口残差／校准信号（%）",
                 "peak_channel": "残差 RMS 最大的麦通道",
             }, windows),
+            _table("holdout_attribution", "留样窗成分误差降幅", {
+                "first_id": "首条记录编号",
+                "first_sample": "起始采样点",
+                "last_sample": "末采样点（含）",
+                "start_ms": "起点（毫秒）",
+                "end_ms_exclusive": "终点（毫秒，不含）",
+                "sample_count": "参与计算采样点数",
+                "excluded_count": "剔除采样点数",
+                "component": "成分",
+                **{key: f"{MIC_LABELS[key]}均方误差降幅" for key in MIC_KEYS},
+            }, attribution),
         ],
         "warnings": warnings,
     }

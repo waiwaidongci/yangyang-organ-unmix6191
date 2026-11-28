@@ -15,6 +15,10 @@ def rms(values: np.ndarray, axis: int | None = None):
     return np.sqrt(np.mean(np.square(values), axis=axis))
 
 
+def _kept_mask(length: int, keep: np.ndarray | None) -> np.ndarray:
+    return np.ones(length, dtype=bool) if keep is None else keep
+
+
 def _correlation(left: np.ndarray, right: np.ndarray) -> float | None:
     left_centered = left - left.mean()
     right_centered = right - right.mean()
@@ -24,54 +28,105 @@ def _correlation(left: np.ndarray, right: np.ndarray) -> float | None:
     return float(np.clip(np.dot(left_centered, right_centered) / denominator, -1.0, 1.0))
 
 
-def dependence_rows(scores: np.ndarray, calibration_count: int, components: list[str]) -> list[dict]:
+def dependence_rows(
+    scores: np.ndarray,
+    calibration_count: int,
+    components: list[str],
+    keep: np.ndarray | None = None,
+) -> list[dict]:
+    keep = _kept_mask(len(scores), keep)
     records = []
-    for split, values in ((CALIBRATION, scores[:calibration_count]), (HOLDOUT, scores[calibration_count:])):
-        # Tied ranks keep repeated amplitudes from acquiring spurious order.
-        amplitude_ranks = rankdata(np.abs(values), axis=0)
-        varying_signal = np.ptp(values, axis=0) > MIN_SIGNAL_RMS
-        varying_amplitude = np.ptp(np.abs(values), axis=0) > MIN_SIGNAL_RMS
+    for split, positions in (
+        (CALIBRATION, np.arange(calibration_count)),
+        (HOLDOUT, np.flatnonzero(keep[calibration_count:]) + calibration_count),
+    ):
+        values = scores[positions]
         for left, right in combinations(range(len(components)), 2):
+            pearson = spearman = None
+            if values.shape[0]:
+                # Tied ranks keep repeated amplitudes from acquiring spurious order.
+                amplitude_ranks = rankdata(np.abs(values), axis=0)
+                varying_signal = np.ptp(values, axis=0) > MIN_SIGNAL_RMS
+                varying_amplitude = np.ptp(np.abs(values), axis=0) > MIN_SIGNAL_RMS
+                if varying_signal[left] and varying_signal[right]:
+                    pearson = _correlation(values[:, left], values[:, right])
+                if varying_amplitude[left] and varying_amplitude[right]:
+                    spearman = _correlation(amplitude_ranks[:, left], amplitude_ranks[:, right])
             records.append({
                 "split": split,
                 "left": components[left],
                 "right": components[right],
-                "pearson": _correlation(values[:, left], values[:, right])
-                if varying_signal[left] and varying_signal[right] else None,
-                "amplitude_spearman": _correlation(amplitude_ranks[:, left], amplitude_ranks[:, right])
-                if varying_amplitude[left] and varying_amplitude[right] else None,
+                "pearson": pearson,
+                "amplitude_spearman": spearman,
             })
     return records
 
 
-def residual_rows(microphones: np.ndarray, separation: Separation, calibration_count: int) -> list[dict]:
+def residual_rows(
+    microphones: np.ndarray,
+    separation: Separation,
+    calibration_count: int,
+    keep: np.ndarray | None = None,
+) -> list[dict]:
+    keep = _kept_mask(len(microphones), keep)
+    holdout_positions = np.flatnonzero(keep[calibration_count:]) + calibration_count
     calibration_scale = rms(microphones[:calibration_count] - separation.mean, axis=0)
     calibration_error = rms(separation.residual[:calibration_count], axis=0)
-    holdout_error = rms(separation.residual[calibration_count:], axis=0)
+    holdout_error = (
+        rms(separation.residual[holdout_positions], axis=0)
+        if holdout_positions.size else None
+    )
     records = []
-    for key, scale, fit, held in zip(MIC_KEYS, calibration_scale, calibration_error, holdout_error):
+    for position, (key, scale, fit) in enumerate(zip(MIC_KEYS, calibration_scale, calibration_error)):
+        held = None if holdout_error is None else float(holdout_error[position])
         records.append({
             "channel": MIC_LABELS[key],
             "calibration_signal_rms": float(scale),
             "calibration_residual_rms": float(fit),
-            "holdout_residual_rms": float(held),
-            "holdout_residual_pct": float(100 * held / scale) if scale > MIN_SIGNAL_RMS else None,
+            "holdout_residual_rms": held,
+            "holdout_residual_pct": (
+                float(100 * held / scale)
+                if held is not None and scale > MIN_SIGNAL_RMS else None
+            ),
         })
     return records
 
 
-def review_rows(rows: list[dict], residual: np.ndarray, calibration_count: int, scale: float) -> list[dict]:
+def holdout_residual_error(
+    separation: Separation, calibration_count: int, keep: np.ndarray | None = None,
+) -> float | None:
+    keep = _kept_mask(len(separation.residual), keep)
+    positions = np.flatnonzero(keep[calibration_count:]) + calibration_count
+    if not positions.size:
+        return None
+    return float(rms(separation.residual[positions]))
+
+
+def review_rows(
+    rows: list[dict],
+    residual: np.ndarray,
+    calibration_count: int,
+    scale: float,
+    keep: np.ndarray | None = None,
+) -> list[dict]:
+    keep = _kept_mask(len(rows), keep)
     rate = rows[0]["sample_rate_hz"]
     window_samples = round(rate * REVIEW_WINDOW_MS / 1000)
     records = []
     for start in range(calibration_count, len(rows), window_samples):
         end = min(len(rows), start + window_samples)
-        window = residual[start:end]
+        positions = [index for index in range(start, end) if keep[index]]
         first_index = rows[start]["sample_index"]
         last_index = rows[end - 1]["sample_index"]
-        channel_rms = rms(window, axis=0)
-        strongest_channel = int(np.argmax(channel_rms))
-        residual_pct = round(100 * float(rms(window)) / scale, 6)
+        if positions:
+            window = residual[positions]
+            channel_rms = rms(window, axis=0)
+            strongest_channel = int(np.argmax(channel_rms))
+            residual_pct = round(100 * float(rms(window)) / scale, 6)
+            peak_channel = MIC_LABELS[MIC_KEYS[strongest_channel]] if residual_pct > 0 else None
+        else:
+            residual_pct = 0.0
+            peak_channel = None
         records.append({
             "priority": 0,
             "first_id": rows[start]["id"],
@@ -79,9 +134,9 @@ def review_rows(rows: list[dict], residual: np.ndarray, calibration_count: int, 
             "last_sample": last_index,
             "start_ms": 1000 * first_index / rate,
             "end_ms_exclusive": 1000 * (last_index + 1) / rate,
-            "sample_count": end - start,
+            "sample_count": len(positions),
             "residual_pct": residual_pct,
-            "peak_channel": MIC_LABELS[MIC_KEYS[strongest_channel]] if residual_pct > 0 else None,
+            "peak_channel": peak_channel,
         })
     records.sort(key=lambda record: (-record["residual_pct"], record["first_sample"]))
     for priority, record in enumerate(records, 1):

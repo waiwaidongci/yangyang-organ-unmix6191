@@ -14,7 +14,16 @@ from src.utils.time import utc_stamp
 
 def run_info(run, review):
     fields = ('id', 'label', 'dataset_id', 'created_at', 'status', 'settings')
-    return {**{key: getattr(run, key) for key in fields}, 'decision': review.decision if review else None}
+    return {
+        **{key: getattr(run, key) for key in fields},
+        'decision': review.decision if review else None,
+        'parent_id': run.parent_id,
+        'root_id': run.root_id if run.root_id is not None else run.id,
+        'revision': run.revision or 0,
+        'excluded_samples': run.excluded_samples or [],
+        'superseded_at': run.superseded_at,
+        'superseded_by': run.superseded_by,
+    }
 
 
 def list_runs(session, actor):
@@ -56,8 +65,11 @@ def create_run(session, payload, actor):
     result, error = calculate(rows, settings)
     run = Run(label=payload.label, dataset_id=payload.dataset_id, created_by=actor_id,
               created_at=created_at, settings=settings, result=result, error=error,
-              status=RunStatus.FAILED if error is not None else RunStatus.COMPLETED)
+              status=RunStatus.FAILED if error is not None else RunStatus.COMPLETED,
+              revision=0, excluded_samples=[])
     session.add(run)
+    session.flush()
+    run.root_id = run.id
     session.commit()
     return run_info(run, None)
 

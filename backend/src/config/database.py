@@ -1,3 +1,5 @@
+import os
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -8,7 +10,11 @@ class Base(DeclarativeBase):
     pass
 
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+if DATABASE_URL.startswith('sqlite'):
+    # 签收与剔除可能并发写入同一运行记录；给写锁留出等待时间而不是立即报错。
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args={'timeout': 30})
+else:
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 Session = sessionmaker(bind=engine, expire_on_commit=False)
 
 
@@ -16,6 +22,7 @@ Session = sessionmaker(bind=engine, expire_on_commit=False)
 def configure_sqlite(connection, _):
     if engine.dialect.name == 'sqlite':
         connection.execute('PRAGMA foreign_keys = ON')
+        connection.execute('PRAGMA busy_timeout = 30000')
 
 
 def session_scope():
